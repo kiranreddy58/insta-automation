@@ -118,3 +118,25 @@ test('owner-only permalink selection, catch-up and kill switch',async()=>{
   assert.match(await (await send('/',{},auto)).text(),/Public replies enabled/)
   assert.match(await (await send('/',{},{...auto,ENABLED:'false'})).text(),/Automatic DMs off/)
 })
+test('explicit subscription command registers both fields exactly once',async()=>{
+  const auto={...env,META_ACCESS_TOKEN:'dummy',GUIDE_URL:'https://docs.google.com/document/d/example/view',CAPTURE_TEST:'false',REEL_IDS:undefined}
+  const prev=globalThis.fetch
+  let calls=0
+  globalThis.fetch=async(url,init)=>{
+    if(url.includes('subscribed_apps')){
+      if(init.method==='POST'){
+        calls++
+        assert.equal(new URLSearchParams(init.body).get('subscribed_fields'),'comments,messages')
+        return Response.json({success:true})
+      }
+      return Response.json({data:calls?[{id:'1',subscribed_fields:['comments','messages']}]:[]})
+    }
+    return prev(url,init)
+  }
+  db.exec("UPDATE launch SET target='',media='',active=0,checked=0,sync='subscribe'")
+  await worker.scheduled({},auto)
+  assert.match(db.prepare('SELECT sync FROM launch').get().sync,/^registered readback:confirmed fields:comments,messages/)
+  db.exec("UPDATE launch SET checked=0")
+  await worker.scheduled({},auto)
+  assert.equal(calls,1)
+})

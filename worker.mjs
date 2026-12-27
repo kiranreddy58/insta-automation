@@ -242,7 +242,8 @@ async function remember(c,db,recipientId,now){
   await db.prepare("INSERT OR IGNORE INTO requests(who,opened,state) VALUES(?,?,'waiting')").bind(who,now).run()
 }
 async function replyToRequest(c,db,event){
-  const id=event?.sender?.id, msg=event?.message, stamp=event?.timestamp
+  const id=event?.sender?.id, msg=event?.message, rawTime=Number(event?.timestamp)
+  const stamp=rawTime<100000000000?rawTime*1000:rawTime
   const now=Date.now()
   if(!numeric(id)||id===c.account||event?.recipient?.id!==c.account||msg?.is_echo||msg?.is_deleted||!msg?.mid||
     typeof msg.text!=='string'||!/^roadmap[.!\s]*$/i.test(msg.text.trim())||
@@ -405,7 +406,7 @@ async function checkLaunch(env,now){
   const db=env.DB, c=campaign(env)
   await initLaunch(db)
   const row=await db.prepare('SELECT * FROM launch WHERE id=1').first()
-  if(!row||row.checked>now-45000||row.active)return
+  if(!row || row.active || row.checked>now-45000 || (!row.target && row.checked && row.sync!=='subscribe' && row.checked>now-900000))return
   const status=[]
   let media=''
   try{
@@ -416,8 +417,21 @@ async function checkLaunch(env,now){
     const subs=await graph(c,c.account+'/subscribed_apps')
     const app=array(subs.data?.data).find(a=>String(a.id)===c.app)
     status.push('subscription:'+(app?'yes':subs.ok?'not-listed':apiStatus(subs)))
+    // Only an explicit, one-time owner command in private D1 can change the subscription.
+    if(row.sync==='subscribe' && v.ready && subs.ok){
+      const claim=await db.prepare("UPDATE launch SET sync='registering' WHERE id=1 AND sync='subscribe' AND active=0").run()
+      if(claim.meta.changes===1){
+        const fields=[...new Set([...array(app?.subscribed_fields).filter(s=>typeof s==='string'&&/^[a-z_]+$/.test(s)),'comments','messages'])]
+        const post=await graph(c,c.account+'/subscribed_apps',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({subscribed_fields:fields.join(',')}).toString()})
+        const registered=post.ok && post.data?.success===true
+        const check=await graph(c,c.account+'/subscribed_apps')
+        const entry=array(check.data?.data).find(a=>String(a.id)===c.app)
+        const summary=(registered?'registered':'failed:'+apiStatus(post))+' readback:'+(entry?'confirmed':check.ok?'unlisted':apiStatus(check))+' fields:'+array(entry?.subscribed_fields).filter(s=>['comments','messages'].includes(s)).join(',')
+        await db.prepare("UPDATE launch SET sync=? WHERE id=1 AND sync='registering'").bind(summary).run()
+      }
+    }
     if(!row.target && Array.isArray(list.data?.data))status.push('reels:'+list.data.data.filter(x=>x.media_product_type==='REELS').length)
-    if(row.target && v.ready && list.ok && /^[A-Za-z0-9_-]{5,32}$/.test(row.target)){
+    if(row.target && v.ready && (app || row.sync.startsWith('registered ')) && list.ok && /^[A-Za-z0-9_-]{5,32}$/.test(row.target)){
       const item=array(list.data?.data).find(m=>m.media_product_type==='REELS' && numeric(m.id) && typeof m.permalink==='string' && m.permalink.split('/').filter(Boolean).at(-1)===row.target)
       if(item){
         const probe=await graph(c,item.id+'/comments?fields=id&limit=1')

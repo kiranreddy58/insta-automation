@@ -32,7 +32,7 @@ When ENABLED and REEL_IDS are absent and capture is off, the scheduled job check
 To activate exactly one approved Reel, use the private D1 console to set the shortcode from its permalink. Replace the placeholder below. This authorizes public replies after the next successful check of the owner's recent Reels, comment access, token, grants and account.
 
 ~~~sql
-UPDATE launch SET target='APPROVED_SHORTCODE',active=0,media='',checked=0,sync='' WHERE id=1;
+UPDATE launch SET target='APPROVED_SHORTCODE',active=0,media='',checked=0 WHERE id=1;
 ~~~
 
 To stop and disarm managed sending, use this command. Turning off only the active flag leaves a pending target that can rearm.
@@ -42,4 +42,12 @@ UPDATE launch SET target='',active=0,media='',checked=0 WHERE id=1;
 ~~~
 
 The first 100 comments returned by Meta are scanned each minute in the first hour, then every 15 minutes for seven days. This catches early comments and supplements signed webhooks. Duplicate comment IDs cannot enqueue a second opening reply. Verify real delivery in the inbox. A successful connection check is not a DM delivery receipt.
+
+
+If the account dashboard is on but the app is missing from the API subscription list, review current fields, then issue a one-time registration command in D1 before setting the target. Only do this with the account owner's approval. This uses the configured integration token. Check sync for the result and status for the next API readback.
+
+~~~sql
+UPDATE launch SET sync='subscribe',checked=0 WHERE id=1 AND active=0 AND target='';
+~~~
+
 
