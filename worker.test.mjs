@@ -19,23 +19,77 @@ test('public dashboard and verification',async()=>{
   assert.equal((await send(path,{method:'POST'})).status,403)
 })
 test('signed delivery, deduplication, gated send and no replay',async()=>{
-  const body=JSON.stringify({object:'instagram',entry:[{id:'2',changes:[{field:'comments',value:{comment_id:'4',media:{id:'3'},from:{id:'5',username:'tester'},text:'Guide!'}}]}]})
+  const body=JSON.stringify({object:'instagram',entry:[{id:'2',changes:[{field:'comments',value:{comment_id:'4',media:{id:'3'},from:{id:'5',username:'tester'},text:'Roadmap!'}}]}]})
   const headers={'X-Hub-Signature-256':'sha256='+createHmac('sha256',env.META_APP_SECRET).update(body).digest('hex')}
   assert.equal((await send(path,{method:'POST',body:body+' ',headers})).status,403)
   for(let i=0;i<2;i++)assert.equal((await send(path,{method:'POST',body,headers})).status,200)
   assert.equal(db.prepare('SELECT * FROM replies').all().length,1)
   assert.equal(db.prepare('SELECT state FROM replies').get().state,'held')
-  const live={...env,CAPTURE_TEST:'false',ENABLED:'true',TEST_COMMENT_ID:'4',TEST_RECIPIENT_ID:'5',META_ACCESS_TOKEN:'dummy',REPLY_TEXT:'sample'}
+  const live={...env,CAPTURE_TEST:'false',ENABLED:'true',TEST_COMMENT_ID:'4',TEST_RECIPIENT_ID:'5',META_ACCESS_TOKEN:'dummy',GUIDE_URL:'https://docs.google.com/document/d/example/view'}
   let count=0
   globalThis.fetch=async url=>{
     if(url.includes('debug_token'))return Response.json({data:{app_id:'1',is_valid:true,expires_at:0,scopes:['instagram_basic','instagram_manage_comments','instagram_manage_messages']}})
     if(url.includes('assigned_instagram_accounts'))return Response.json({data:[{id:'2',username:'testowner'}]})
     if(url.includes('/4?'))return Response.json({id:'4',timestamp:new Date(Date.now()-1000).toISOString()})
-    if(url.endsWith('/2/messages')){count++;return Response.json({message_id:'example'})}
+    if(url.endsWith('/2/messages')){count++;return Response.json({message_id:'example',recipient_id:'12345'})}
     throw Error()
   }
   await worker.scheduled({},live,{})
   await worker.scheduled({},live,{})
   assert.equal(count,1)
   assert.equal(db.prepare('SELECT state FROM replies').get().state,'sent')
+})
+
+test('only a verified follower replying to an invitation receives the guide once',async()=>{
+  const live={...env,CAPTURE_TEST:'false',ENABLED:'true',TEST_COMMENT_ID:'4',TEST_RECIPIENT_ID:'5',META_ACCESS_TOKEN:'dummy',GUIDE_URL:'https://docs.google.com/document/d/example/view'}
+  const prev=globalThis.fetch
+  const messages=[]
+  let follower=null, checks=0
+  globalThis.fetch=async(url,init)=>{
+    if(url.includes('is_user_follow_business')){checks++;return Response.json({id:'12345',is_user_follow_business:follower})}
+    if(url.endsWith('/2/messages')){messages.push(JSON.parse(init.body));return Response.json({message_id:'sent'})}
+    return prev(url,init)
+  }
+  const deliver=async(id,stamp,opts={})=>{
+    const body=JSON.stringify({object:'instagram',entry:[{id:'2',messaging:[{sender:{id},recipient:{id:'2'},timestamp:stamp,message:{mid:'m'+stamp,text:'roadmap!',...opts}}]}]})
+    const headers={'X-Hub-Signature-256':'sha256='+createHmac('sha256',env.META_APP_SECRET).update(body).digest('hex')}
+    const waits=[]
+    const r=await worker.fetch(new Request('https://example.org'+path,{method:'POST',body,headers}),live,{waitUntil:p=>waits.push(p)})
+    assert.equal(r.status,200)
+    await Promise.all(waits)
+  }
+  const now=Date.now()
+  await deliver('999',now)
+  await deliver('12345',now,{is_echo:true})
+  await deliver('12345',now,{text:'hello'})
+  await deliver('12345',now-86400000)
+  assert.equal(checks,0)
+  await deliver('12345',now)
+  assert.equal(messages.length,0)
+  follower=false
+  await deliver('12345',now+1)
+  await deliver('12345',now+2)
+  assert.equal(messages.length,1)
+  assert.match(messages[0].message.text,/instagram\.com\/testowner/)
+  assert.doesNotMatch(messages[0].message.text,/docs\.google/)
+  follower=true
+  await Promise.all([deliver('12345',now+3),deliver('12345',now+3)])
+  await deliver('12345',now+4)
+  assert.equal(messages.length,2)
+  assert.deepEqual(messages[1].recipient,{id:'12345'})
+  assert.ok(messages[1].message.text.includes(live.GUIDE_URL))
+  assert.equal(db.prepare('SELECT state FROM requests').get().state,'delivered')
+  assert.equal((await send('/',{},live)).status,200)
+  assert.ok(!(await (await send('/',{},live)).text()).includes(live.GUIDE_URL))
+  assert.equal((await send('/',{},{...live,GUIDE_URL:''})).status,503)
+  db.exec('UPDATE requests SET opened=0; UPDATE replies SET updated=0')
+  await worker.scheduled({scheduledTime:0},env,{})
+  assert.equal(db.prepare('SELECT count(*) AS n FROM requests').get().n,0)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM replies').get().n,0)
+})
+test('ROADMAP tester is case-insensitive, accepts whole words only',async()=>{
+  for(const [body,expected] of [['roadmap 🚀','yes'],['ROADMAP','yes'],['roadmaps','no'],['GUIDE','no']]){
+    const res=await send('/preview-match',{method:'POST',headers:{origin:'https://example.org','content-length':String(Buffer.byteLength(body))},body})
+    assert.equal(await res.text(),expected)
+  }
 })

@@ -125,6 +125,7 @@ async function work(c       ,q      ,request=fetch,clock=Date.now) {
   } catch { return end('uncertain','send_network') }
   if(!response.ok || response.data?.error) return rejected(response)
   if(typeof response.data?.message_id!=='string'||!response.data.message_id) return end('uncertain','no_message_id')
+  await q.remember(response.data.recipient_id,clock())
   return end('sent','accepted')
 }
 
@@ -196,7 +197,7 @@ summary{cursor:pointer;font-weight:550}details p{margin-top:10px}code{overflow-w
 <article><h2>Test a comment</h2><p>Try a keyword like <b>${example}</b>. This checks the text only and never sends a DM.</p>
 <form><input aria-label="Sample comment" required maxlength="1500" value="${example}"><button>Check match</button></form>
 <output aria-live="polite">Ready to test · ${escape(c.mode)} match · ${c.fold?'case insensitive':'case sensitive'}</output></article>
-<article><h2>How it works</h2><p>When automation is enabled, a matching comment on a selected Reel can trigger one private reply. The tester above only checks sample text.</p></article><footer>Cloudflare Workers · ${escape(c.version)} <a href="/healthz">Server health</a></footer></main>
+<article><h2>How it works</h2><p>Comment <b>ROADMAP</b> on the featured Reel. When replies are on, you’ll receive a profile link. Follow the account and reply <b>ROADMAP</b> in the chat. After Instagram confirms your follow, you’ll receive the guide. This tester never sends messages.</p></article><footer>Cloudflare Workers · ${escape(c.version)} <a href="/healthz">Server health</a> · <a href="/privacy">Privacy & deletion</a></footer></main>
 <script nonce="${nonce}">
 document.querySelector('form').onsubmit=async event=>{
   event.preventDefault()
@@ -221,17 +222,84 @@ async function equal(a,b){
 }
 const text=(message,status=200)=>new Response(message,{status,headers:{'Cache-Control':'no-store'}})
 const deny=()=>text('Forbidden',403)
+const day=86400000
+const followURL=c=>'https://www.instagram.com/'+c.username+'/'
+const intro=c=>'Thanks for asking for the AI roadmap! Follow @'+c.username+' here: '+followURL(c)+' Then reply ROADMAP in this chat so I can check and send the guide. Already following? Just reply ROADMAP.'
+function campaign(env) {
+  const c=config({...env,META_APP_ID:env.META_APP_ID||'0',INSTAGRAM_ACCOUNT_ID:env.INSTAGRAM_ACCOUNT_ID||'0',INSTAGRAM_USERNAME:env.INSTAGRAM_USERNAME||'unset',KEYWORDS:'ROADMAP',MATCH_MODE:'word',CASE_INSENSITIVE:'true',REPLY_TEXT:'Follow to request the guide'})
+  c.guide=env.GUIDE_URL||''
+  c.reply=intro(c)
+  if(c.enabled && (!/^https:\/\/docs\.google\.com\/document\/d\/[\w-]+\/(edit|view|preview)(\?[^\s]*)?$/.test(c.guide) || !/^[a-z0-9._]+$/.test(c.username) || !c.verify || !c.secret || c.account==='0' || c.app==='0' || c.reels.length!==1)) throw Error('Incomplete campaign')
+  return c
+}
+async function identify(c,id){
+  const bytes=await digest(JSON.stringify([c.secret,c.account,c.reels,c.live,id]))
+  return Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('')
+}
+async function remember(c,db,recipientId,now){
+  if(!numeric(recipientId)||recipientId===c.account)return
+  const who=await identify(c,recipientId)
+  await db.prepare("INSERT OR IGNORE INTO requests(who,opened,state) VALUES(?,?,'waiting')").bind(who,now).run()
+}
+async function replyToRequest(c,db,event){
+  const id=event?.sender?.id, msg=event?.message, stamp=event?.timestamp
+  const now=Date.now()
+  if(!numeric(id)||id===c.account||event?.recipient?.id!==c.account||msg?.is_echo||msg?.is_deleted||!msg?.mid||
+    typeof msg.text!=='string'||!/^roadmap[.!\s]*$/i.test(msg.text.trim())||
+    !Number.isSafeInteger(stamp)||stamp>now+60000||now-stamp>=day-60000)return
+  const who=await identify(c,id)
+  const claim=await db.prepare("UPDATE requests SET state='checking',last_event=? WHERE who=? AND opened<=? AND opened>? AND last_event<? AND (state='waiting' OR (state='checking' AND last_event<?)) RETURNING reminded").bind(stamp,who,stamp,now-7*day,stamp,now-120000).first()
+  if(!claim)return
+  const update=async(state,remind=0)=>db.prepare("UPDATE requests SET state=?,reminded=MAX(reminded,?) WHERE who=? AND last_event=?").bind(state,remind,who,stamp).run()
+  let profile
+  try{
+    if(!(await verify(c)).ready)return update('waiting')
+    profile=await graph(c,id+'?fields=is_user_follow_business')
+  }catch{return update('waiting')}
+  const follows=profile.data?.is_user_follow_business
+  if(!profile.ok || profile.data?.error || typeof follows!=='boolean' || (profile.data.id && profile.data.id!==id) || Date.now()-stamp>=day-30000)return update('waiting')
+  if(!follows&&claim.reminded)return update('waiting')
+  const message=follows?'Here’s your AI Beyond Chatbots roadmap, including the research prompt and exercise: '+c.guide:
+    'I can’t see your follow yet. Follow @'+c.username+' at '+followURL(c)+' and reply ROADMAP again in a moment.'
+  const lock=await update('sending',follows?0:1)
+  if(lock.meta.changes!==1)return
+  let sent
+  try{
+    sent=await graph(c,c.account+'/messages',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({recipient:{id},message:{text:message}})})
+  }catch{return update('uncertain')}
+  if(sent.ok && sent.data?.message_id && !sent.data.error)return update(follows?'delivered':'waiting')
+  return update(sent.status>=400 && sent.status<500 && sent.status!==408 && sent.data?.error?'waiting':'uncertain')
+}
+async function followUps(c,db,data){
+  for(const root of array(Array.isArray(data)?data:[data])){
+    if(root?.object!=='instagram')continue
+    for(const entry of array(root.entry)){
+      if(entry?.id!==c.account)continue
+      for(const event of array(entry.messaging)){
+        if(!event?.message?.text || event.message.is_echo)continue
+        await replyToRequest(c,db,event)
+      }
+    }
+  }
+}
+async function cleanup(db){
+  const before=Date.now()-30*day
+  await db.batch([db.prepare('DELETE FROM requests WHERE opened<?').bind(before),db.prepare('DELETE FROM replies WHERE updated<?').bind(before)])
+}
+
 async function storage(db){
   if(!db) throw Error('Database missing')
+  await db.prepare("CREATE TABLE IF NOT EXISTS requests(who TEXT PRIMARY KEY,opened INTEGER NOT NULL,state TEXT NOT NULL,last_event INTEGER DEFAULT 0,reminded INTEGER DEFAULT 0)").run()
   await db.prepare("CREATE TABLE IF NOT EXISTS replies(id TEXT PRIMARY KEY,account TEXT,media TEXT,author TEXT,lane TEXT,rule TEXT,state TEXT,reason TEXT DEFAULT '',attempts INTEGER DEFAULT 0,updated INTEGER,due INTEGER DEFAULT 0,lease TEXT)").run()
   await db.prepare('CREATE INDEX IF NOT EXISTS ready ON replies(state,due)').run()
   await db.prepare('CREATE TABLE IF NOT EXISTS throttle(id INTEGER PRIMARY KEY,until_ms INTEGER)').run()
   await db.prepare('INSERT OR IGNORE INTO throttle VALUES(1,0)').run()
 }
-const rule=c=>JSON.stringify([c.username,c.keywords,c.mode,c.fold])
-function queue(db){
+const rule=c=>JSON.stringify(['roadmap-v1',c.username,c.keywords,c.mode,c.fold])
+function queue(db,c){
   const sql=(s,...values)=>db.prepare(s).bind(...values)
   return {
+    remember:(id,now)=>remember(c,db,id,now),
     async claim(c,now){
       const lease=crypto.randomUUID()
       const results=await db.batch([
@@ -257,12 +325,27 @@ async function drain(c,db){
   if(!c.enabled||!db||!c.secret||!c.verify)return
   await storage(db)
   const pending=await db.prepare("SELECT 1 AS found FROM replies WHERE state IN ('held','pending','checking','sending') AND due<=? LIMIT 1").bind(Date.now()).first()
-  if(pending && (await verify(c)).ready) await work(c,queue(db))
+  if(pending && (await verify(c)).ready) await work(c,queue(db,c))
 }
 async function handle(req,env,ctx){
   const url=new URL(req.url)
+  if(url.pathname==='/privacy'||url.pathname==='/deletion'){
+    return new Response(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Instagram automation privacy | Kiran AI Updates</title>
+<style>body{margin:7vh auto;padding:0 24px;max-width:680px;color:#183047;font:17px/1.6 system-ui,sans-serif}h1,h2{line-height:1.2}a,h2{color:#086960}h2{font-size:1.25em;margin-top:2em}</style>
+<main><a href="https://www.instagram.com/kiran.ai.updates/">@kiran.ai.updates</a><h1>Instagram automation privacy notice</h1><p>Effective 27 December 2026</p>
+<p>Kiran AI Updates runs the Automation app to answer requests for educational guides on Instagram. Participating is optional.</p>
+<h2>What happens when you request a guide</h2>
+<p>Meta sends the app Instagram events. It checks the account, Reel, comment, sender and message identifiers, username, text and timestamps to recognize requests and prevent duplicate replies. A matching ROADMAP comment can trigger a private message. If you reply ROADMAP, the app asks Instagram whether you follow the account. It sends the guide only after a positive result. You can stop by leaving the conversation.</p>
+<h2>What we keep</h2>
+<p>Cloudflare Workers processes the events. Our D1 database keeps delivery records, including comment and media IDs, timestamps, status, retry information and a pseudonymous recipient identifier. Restricted tests may also store an Instagram user ID. We do not save message bodies, comment text or follower lists in this database. Scheduled cleanup removes request records after 30 days and delivery records 30 days after their last update.</p>
+<h2>Services involved</h2>
+<p>We use Meta for Instagram messaging and Cloudflare for hosting and storage. The guide opens in Google Docs. Anyone with its link can view it. We do not sell these records or use them for advertising. Meta, Google and Cloudflare manage their own service records under their respective policies.</p>
+<h2 id="deletion">Access or deletion requests</h2>
+<p>Send a direct message to <a href="https://www.instagram.com/kiran.ai.updates/">@kiran.ai.updates</a> from the account you used. Write “Delete my automation data” or describe your privacy question. Include the Reel link and approximate date to help locate your request. We may ask you to verify the account. Never send a password. The account owner handles these requests manually. Deleting automation records does not remove messages or comments from Instagram.</p></main></html>`,{headers:{'Content-Type':'text/html;charset=utf-8','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"}})
+  }
+
   if(url.pathname==='/healthz')return text('ok')
-  const c=config({...env,META_APP_ID:env.META_APP_ID||'0',INSTAGRAM_ACCOUNT_ID:env.INSTAGRAM_ACCOUNT_ID||'0',INSTAGRAM_USERNAME:env.INSTAGRAM_USERNAME||'unset'})
+  const c=campaign(env)
   if(url.pathname==='/' && req.method==='GET'){
     const {html,nonce}=dashboard(c)
     return new Response(html,{headers:{'Content-Type':'text/html;charset=utf-8','Cache-Control':'no-store','Content-Security-Policy':"default-src 'none'; frame-ancestors 'none'; style-src 'unsafe-inline'; connect-src 'self'; script-src 'nonce-"+nonce+"'"}})
@@ -290,6 +373,10 @@ async function handle(req,env,ctx){
   try{data=JSON.parse(new TextDecoder().decode(raw))}catch{return text('Bad JSON',400)}
   if(!c.enabled&&!c.capture)return text('EVENT_RECEIVED')
   if(c.account==='0'||c.app==='0'||c.username==='unset'||!c.verify||!c.reels.length)return text('Setup incomplete',503)
+  if(c.enabled){
+    await storage(env.DB)
+    ctx.waitUntil(followUps(c,env.DB,data))
+  }
   const rows=events(c,data).filter(v=>c.capture||c.live||(v.id===c.testId&&v.author===c.recipient))
   if(rows.length){
     await storage(env.DB)
@@ -300,5 +387,5 @@ async function handle(req,env,ctx){
 }
 export default {
   async fetch(req,env,ctx){try{return await handle(req,env,ctx)}catch{return text('Service unavailable',503)}},
-  async scheduled(event,env,ctx){if(env.ENABLED==='true')await drain(config(env),env.DB)}
+  async scheduled(event,env,ctx){if(!env.DB)return; await storage(env.DB); if(new Date(event?.scheduledTime??Date.now()).getUTCMinutes()===0)await cleanup(env.DB); if(env.ENABLED==='true')await drain(campaign(env),env.DB)}
 }
