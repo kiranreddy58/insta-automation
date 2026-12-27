@@ -24,3 +24,22 @@ Keep D1 and credentials private. The hourly job purges request records after 30 
 
 [Meta private replies](https://developers.facebook.com/documentation/instagram-platform/private-replies) · [Unified Login](https://developers.facebook.com/documentation/instagram-platform/instagram-api-with-unified-login/)
 
+
+## Managed launch for a new Reel
+
+When ENABLED and REEL_IDS are absent and capture is off, the scheduled job checks authorization and writes a short status to the private D1 launch table. No messages are sent while the target is blank. Inspect the status before launch. The signed column is the most recent authenticated webhook timestamp in milliseconds.
+
+To activate exactly one approved Reel, use the private D1 console to set the shortcode from its permalink. Replace the placeholder below. This authorizes public replies after the next successful check of the owner's recent Reels, comment access, token, grants and account.
+
+~~~sql
+UPDATE launch SET target='APPROVED_SHORTCODE',active=0,media='',checked=0,sync='' WHERE id=1;
+~~~
+
+To stop and disarm managed sending, use this command. Turning off only the active flag leaves a pending target that can rearm.
+
+~~~sql
+UPDATE launch SET target='',active=0,media='',checked=0 WHERE id=1;
+~~~
+
+The first 100 comments returned by Meta are scanned each minute in the first hour, then every 15 minutes for seven days. This catches early comments and supplements signed webhooks. Duplicate comment IDs cannot enqueue a second opening reply. Verify real delivery in the inbox. A successful connection check is not a DM delivery receipt.
+

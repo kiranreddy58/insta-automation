@@ -345,7 +345,7 @@ async function handle(req,env,ctx){
   }
 
   if(url.pathname==='/healthz')return text('ok')
-  const c=campaign(env)
+  const c=await selected(env)
   if(url.pathname==='/' && req.method==='GET'){
     const {html,nonce}=dashboard(c)
     return new Response(html,{headers:{'Content-Type':'text/html;charset=utf-8','Cache-Control':'no-store','Content-Security-Policy':"default-src 'none'; frame-ancestors 'none'; style-src 'unsafe-inline'; connect-src 'self'; script-src 'nonce-"+nonce+"'"}})
@@ -371,6 +371,10 @@ async function handle(req,env,ctx){
   if(!await crypto.subtle.verify('HMAC',key,Uint8Array.from(sig.slice(7).match(/../g),s=>parseInt(s,16)),raw))return deny()
   let data
   try{data=JSON.parse(new TextDecoder().decode(raw))}catch{return text('Bad JSON',400)}
+  if(env.DB && env.ENABLED==null && env.META_ACCESS_TOKEN && env.GUIDE_URL){
+    await initLaunch(env.DB)
+    await env.DB.prepare('UPDATE launch SET signed=? WHERE id=1').bind(Date.now()).run()
+  }
   if(!c.enabled&&!c.capture)return text('EVENT_RECEIVED')
   if(c.account==='0'||c.app==='0'||c.username==='unset'||!c.verify||!c.reels.length)return text('Setup incomplete',503)
   if(c.enabled){
@@ -380,12 +384,82 @@ async function handle(req,env,ctx){
   const rows=events(c,data).filter(v=>c.capture||c.live||(v.id===c.testId&&v.author===c.recipient))
   if(rows.length){
     await storage(env.DB)
-    for(let i=0;i<rows.length;i+=30)await env.DB.batch(rows.slice(i,i+30).map(v=>env.DB.prepare('INSERT OR IGNORE INTO replies(id,account,media,author,lane,rule,state,updated) VALUES(?,?,?,?,?,?,?,?)').bind(v.id,c.account,v.media,c.live?null:v.author,c.live?'public':'test',rule(c),c.capture?'held':'pending',Date.now())))
+    await storeRows(env.DB,c,rows)
     if(c.enabled)ctx.waitUntil(drain(c,env.DB))
   }
   return text('EVENT_RECEIVED')
 }
+
+// A single owner-only control row. No HTTP route writes launch settings.
+async function initLaunch(db){
+  await db.prepare("CREATE TABLE IF NOT EXISTS launch(id INTEGER PRIMARY KEY CHECK(id=1), target TEXT DEFAULT '',media TEXT DEFAULT '',active INTEGER DEFAULT 0,checked INTEGER DEFAULT 0,status TEXT DEFAULT 'pending',signed INTEGER DEFAULT 0,sync TEXT DEFAULT '',started INTEGER DEFAULT 0)").run()
+  await db.prepare("INSERT OR IGNORE INTO launch(id) VALUES(1)").run()
+}
+async function selected(env){
+  if(!env.DB || env.ENABLED!=null || env.CAPTURE_TEST==='true' || env.REEL_IDS)return campaign(env)
+  let row;try{row=await env.DB.prepare("SELECT media FROM launch WHERE id=1 AND active=1 AND media<>'' AND target<>''").first()}catch{return campaign(env)}
+  return row?.media ? campaign({...env,ENABLED:'true',PUBLIC_SEND:'true',REEL_IDS:row.media}) : campaign(env)
+}
+const apiStatus=r=>r.ok?'ok':'http'+r.status+'_'+(Number(r.data?.error?.code)||0)
+async function checkLaunch(env,now){
+  const db=env.DB, c=campaign(env)
+  await initLaunch(db)
+  const row=await db.prepare('SELECT * FROM launch WHERE id=1').first()
+  if(!row||row.checked>now-45000||row.active)return
+  const status=[]
+  let media=''
+  try{
+    const v=await verify(c)
+    status.push(v.valid?'valid':'invalid',v.appMatches?'app-ok':'wrong-app',v.accountMatches?'owner-ok':'owner-missing',v.grantedRequested.length+'-grants',v.ready?'verified':'blocked')
+    const list=await graph(c,c.account+'/media?fields=id,permalink,media_product_type,timestamp&limit=12')
+    status.push('media:'+apiStatus(list))
+    const subs=await graph(c,c.account+'/subscribed_apps')
+    const app=array(subs.data?.data).find(a=>String(a.id)===c.app)
+    status.push('subscription:'+(app?'yes':subs.ok?'not-listed':apiStatus(subs)))
+    if(!row.target && Array.isArray(list.data?.data))status.push('reels:'+list.data.data.filter(x=>x.media_product_type==='REELS').length)
+    if(row.target && v.ready && list.ok && /^[A-Za-z0-9_-]{5,32}$/.test(row.target)){
+      const item=array(list.data?.data).find(m=>m.media_product_type==='REELS' && numeric(m.id) && typeof m.permalink==='string' && m.permalink.split('/').filter(Boolean).at(-1)===row.target)
+      if(item){
+        const probe=await graph(c,item.id+'/comments?fields=id&limit=1')
+        status.push('comments:'+apiStatus(probe))
+        if(probe.ok && Array.isArray(probe.data?.data)){
+          campaign({...env,ENABLED:'true',PUBLIC_SEND:'true',REEL_IDS:item.id})
+          media=item.id
+        }
+      }else status.push('waiting-for-reel')
+    }
+  }catch(e){status.push(e?.message==='Debug request failed'?'token-check-failed':'check-failed')}
+  await db.prepare('UPDATE launch SET checked=?,status=?,media=?,active=?,started=? WHERE id=1 AND target=? AND active=0').bind(now,status.join(' '),media,media?1:0,media?now:0,row.target).run()
+}
+async function storeRows(db,c,rows){
+  for(let i=0;i<rows.length;i+=30)await db.batch(rows.slice(i,i+30).map(v=>db.prepare('INSERT OR IGNORE INTO replies(id,account,media,author,lane,rule,state,updated) VALUES(?,?,?,?,?,?,?,?)').bind(v.id,c.account,v.media,c.live?null:v.author,c.live?'public':'test',rule(c),c.capture?'held':'pending',Date.now())))
+}
+async function recoverComments(c,db,now){
+  const row=await db.prepare('SELECT * FROM launch WHERE id=1 AND active=1 AND media=?').bind(c.reels[0]).first()
+  if(!row || now-row.started>7*day || (now-row.started>3600000 && now-row.checked<15*60000))return
+  const page=await graph(c,row.media+'/comments?fields=id,from,text,timestamp&limit=100')
+  const values=array(page.data?.data)
+  const changes=values.filter(v=>!v.parent_id && Date.parse(v.timestamp)>now-week+60000).map(v=>({field:'comments',value:{...v,media:{id:row.media,media_product_type:'REELS'}}}))
+  const rows=events(c,{object:'instagram',entry:[{id:c.account,changes}]})
+  await storeRows(db,c,rows)
+  await db.prepare('UPDATE launch SET sync=?,checked=? WHERE id=1 AND media=?').bind(apiStatus(page)+' read '+values.length+' matched '+rows.length,now,row.media).run()
+}
+async function scheduled(event,env){
+  if(!env.DB)return
+  const now=Date.now()
+  await storage(env.DB)
+  const clean=new Date(event?.scheduledTime??now).getUTCMinutes()===0
+  if(clean)await cleanup(env.DB)
+  const managed=env.ENABLED==null && !env.REEL_IDS && env.CAPTURE_TEST!=='true' && env.META_ACCESS_TOKEN && env.META_APP_SECRET && env.GUIDE_URL
+  if(managed)await checkLaunch(env,now)
+  if(!managed && env.ENABLED!=='true')return
+  const c=await selected(env)
+  if(!c.enabled)return
+  if(managed)await recoverComments(c,env.DB,now).catch(()=>{})
+  await drain(c,env.DB)
+}
+
 export default {
   async fetch(req,env,ctx){try{return await handle(req,env,ctx)}catch{return text('Service unavailable',503)}},
-  async scheduled(event,env,ctx){if(!env.DB)return; await storage(env.DB); if(new Date(event?.scheduledTime??Date.now()).getUTCMinutes()===0)await cleanup(env.DB); if(env.ENABLED==='true')await drain(campaign(env),env.DB)}
+  scheduled
 }

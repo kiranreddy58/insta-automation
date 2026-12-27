@@ -93,3 +93,28 @@ test('ROADMAP tester is case-insensitive, accepts whole words only',async()=>{
     assert.equal(await res.text(),expected)
   }
 })
+test('owner-only permalink selection, catch-up and kill switch',async()=>{
+  const auto={...env,META_ACCESS_TOKEN:'dummy',GUIDE_URL:'https://docs.google.com/document/d/example/view',CAPTURE_TEST:'false',REEL_IDS:undefined}
+  const prev=globalThis.fetch
+  let count=0
+  globalThis.fetch=async(url,init)=>{
+    if(url.includes('/media?'))return Response.json({data:[{id:'3',media_product_type:'REELS',permalink:'https://www.instagram.com/reel/abcDE/'},{id:'9',media_product_type:'FEED',permalink:'https://www.instagram.com/p/wrong/'}]})
+    if(url.includes('/subscribed_apps'))return Response.json({data:[{id:'1'}]})
+    if(url.includes('/3/comments?'))return Response.json({data:[{from:{id:'42',username:'visitor'},text:'roadmap!',id:'4',timestamp:new Date(Date.now()-30000).toISOString()}]})
+    if(url.endsWith('/2/messages')){count++;return Response.json({message_id:'example',recipient_id:'555'})}
+    return prev(url,init)
+  }
+  await worker.scheduled({},auto)
+  assert.equal(db.prepare("SELECT active FROM launch").get().active,0)
+  db.exec("UPDATE launch SET target='wrong',checked=0")
+  await worker.scheduled({},auto)
+  assert.equal(count,0)
+  db.exec("UPDATE launch SET target='abcDE',checked=0; UPDATE throttle SET until_ms=0")
+  await worker.scheduled({},auto)
+  assert.equal(db.prepare("SELECT media FROM launch").get().media,'3')
+  assert.equal(count,1)
+  await worker.scheduled({},auto)
+  assert.equal(count,1)
+  assert.match(await (await send('/',{},auto)).text(),/Public replies enabled/)
+  assert.match(await (await send('/',{},{...auto,ENABLED:'false'})).text(),/Automatic DMs off/)
+})
